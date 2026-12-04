@@ -1,0 +1,54 @@
+name: build
+
+on:
+  workflow_dispatch:
+env:
+  GH_TOKEN: ${{github.token}}
+  GH_REPO: ${{github.repository}}
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+    - name: clone and sync
+      run: |
+        gh auth setup-git
+        gh repo clone $GH_REPO . -- --branch master
+        git push origin upstream/master:master -f
+        TAG=$(git tag --list 'version-*' --sort=-version:refname | head -n1)
+        git push origin $TAG -f
+        gh release view $TAG 1>&- &&
+        echo "release $TAG found" ||
+        echo TAG=$TAG >> $GITHUB_ENV
+    - name: build
+      if: ${{env.TAG}}
+      run: |
+        git switch --detach $TAG
+        ./configure && make -sj$(nproc) sqlite3.c
+        docker run --privileged tonistiigi/binfmt --install arm64
+        docker build . --platform linux/amd64,linux/arm64 --output type=local,dest=_ -f- <<'EOF'
+        FROM alpine AS inst
+        WORKDIR /_src
+        RUN --mount=dst=. <<EOT
+        set -eux
+        apk add --no-cache gcc libc-dev
+        BIN=/_/sqlite3-$(arch)
+        mkdir -vp "${BIN%/*}"
+        CFLAGS='-static-pie -flto -fhardened -Os -fomit-frame-pointer -ffunction-sections -fdata-sections -fvisibility=hidden -fno-unwind-tables -fno-asynchronous-unwind-tables -Wl,-s,--gc-sections'
+        gcc $CFLAGS \
+          -DSQLITE_THREADSAFE=0 -DSQLITE_ENABLE_FTS4 -DSQLITE_ENABLE_FTS5 \
+          -DSQLITE_ENABLE_JSON1 -DSQLITE_ENABLE_RTREE -DSQLITE_ENABLE_EXPLAIN_COMMENTS \
+          shell.c sqlite3.c \
+          -o "$BIN"
+        ! ldd "$BIN" | grep '=>'
+        EOT
+        FROM scratch
+        COPY --from=inst /_ /
+        EOF
+    - name: release
+      if: ${{env.TAG}}
+      run: |
+        ls -l _/*/*
+        gh release create $TAG --title $TAG --draft _/*/*
